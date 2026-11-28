@@ -166,7 +166,8 @@ var SCAN_CONFIG = {
     DELTA: 4,         // D
     MIN_EXPIRY: 5,    // E
     MAX_EXPIRY: 6,    // F
-    MIN_STRIKE: 7     // G
+    MIN_STRIKE: 7,    // G
+    TOP_N: 8          // H — how many top-OI contracts to keep PER EXPIRY (blank/invalid = TOP_N_PER_EXPIRY)
   },
 
 
@@ -187,7 +188,10 @@ var SCAN_CONFIG = {
 
 
   RISK_FREE_RATE: 0.045,
-  TOP_N_PER_EXPIRY: 2,
+  TOP_N_PER_EXPIRY: 2,       // default when DeepDive!H2 is blank/invalid (and for the DailyPipeline)
+  TOP_N_MAX: 25,             // safety cap on DeepDive!H2
+  EXTRINSIC_COL: 15,         // O — script overwrites your 'Extra from current price' formula with a per-row Extrinsic formula
+  EXTRINSIC_HEADER: 'Extrinsic ($)',
 
   // How many rows get background-highlighted after each scan, ranked by
   // highest Open Interest first and lowest Ask-Bid slippage as the
@@ -618,7 +622,13 @@ function runDeepDiveScan(tickerOverride) {
   // filters, same output.
   // --------------------------------------------------------------------------
 
-  var scan = scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent);
+  // H2 = how many top-OI contracts per expiry (3 -> top 3, 5 -> top 5).
+  var topNRaw = Number(sheet.getRange(seedRow, SCAN_CONFIG.SEED_COL.TOP_N).getValue());
+  var topN = (isFinite(topNRaw) && topNRaw >= 1)
+    ? Math.min(Math.floor(topNRaw), SCAN_CONFIG.TOP_N_MAX)
+    : SCAN_CONFIG.TOP_N_PER_EXPIRY;
+
+  var scan = scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN);
 
   if (scan.error) {
     notify_(ui, 'Deep Dive Scan', scan.error);
@@ -694,10 +704,11 @@ function runDeepDiveScan(tickerOverride) {
   // --------------------------------------------------------------------------
 
   writeResults_(sheet, resultRows);
+  writeExtrinsicColumn_(sheet, SCAN_CONFIG.FIRST_OUTPUT_ROW, resultRows.length);
 
   var completionMessage =
     'Wrote ' + resultRows.length + ' rows across ' + futureExpirationsCount +
-    ' expirations (' + scannedCount + ' contracts scanned, ' + skippedCount +
+    ' expirations, top ' + topN + ' per expiry (' + scannedCount + ' contracts scanned, ' + skippedCount +
     ' skipped)' + boundsNote + '.';
 
   // A toast is the nicer interactive experience (non-blocking), so it's
@@ -808,7 +819,8 @@ function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, mi
   };
 }
 
-function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent) {
+function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN) {
+  var keepN = (topN && topN >= 1) ? Math.floor(topN) : SCAN_CONFIG.TOP_N_PER_EXPIRY;
 
   // Cloud Function attempt first — fetches every matching expiration
   // concurrently instead of the sequential forEach loop below, which is
@@ -929,7 +941,7 @@ function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays,
     if (candidates.length === 0) return;
 
     candidates.sort(function (a, b) { return b.oi - a.oi; });
-    var top = candidates.slice(0, SCAN_CONFIG.TOP_N_PER_EXPIRY);
+    var top = candidates.slice(0, keepN);
     top.forEach(function (row) { resultRows.push(row); });
   });
 
@@ -1049,6 +1061,29 @@ function writeResults_(sheet, resultRows) {
 }
 
 
+
+
+/**
+ * Overwrites column O (your old "Extra from current price") with an
+ * Extrinsic formula for every output row, then sets the header.
+ * Extrinsic = option price (H, the bid/ask mid) - intrinsic value, where
+ * intrinsic = max(S-K,0) for a call, max(K-S,0) for a put. Call/put comes
+ * from the strike label's last letter (D, e.g. "$600C"), so it is right
+ * per row and no longer depends on $C$2. One setFormulas call, no API calls.
+ * Applied after reconcileTrailingFormulas_ so trimmed/extended rows agree.
+ */
+function writeExtrinsicColumn_(sheet, firstRow, numberOfRows) {
+  var col = SCAN_CONFIG.EXTRINSIC_COL;
+  var formulas = [];
+  for (var i = 0; i < numberOfRows; i++) {
+    var r = firstRow + i;
+    var k = 'VALUE(SUBSTITUTE(LEFT(D' + r + ',LEN(D' + r + ')-1),"$",""))';
+    formulas.push(['=IF(M' + r + '="","",ROUND(H' + r + '-MAX(IF(RIGHT(D' + r + ',1)="C",G' + r + '-' + k + ',' + k + '-G' + r + '),0),2))']);
+  }
+  sheet.getRange(firstRow, col, numberOfRows, 1).setFormulas(formulas).setNumberFormat('$#,##0.00');
+  var hdr = sheet.getRange(1, col);
+  if (hdr.getValue() !== SCAN_CONFIG.EXTRINSIC_HEADER) hdr.setValue(SCAN_CONFIG.EXTRINSIC_HEADER);
+}
 
 
 /**
