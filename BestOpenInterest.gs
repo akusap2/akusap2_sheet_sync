@@ -167,6 +167,7 @@ var SCAN_CONFIG = {
     MIN_EXPIRY: 5,    // E
     MAX_EXPIRY: 6,    // F
     MIN_STRIKE: 7,    // G
+    DELTA_FLOOR: 9,   // I — puts only: lowest |delta| allowed (blank = no floor)
     TOP_N: 8          // H — how many top-OI contracts to keep PER EXPIRY (blank/invalid = TOP_N_PER_EXPIRY)
   },
 
@@ -622,13 +623,24 @@ function runDeepDiveScan(tickerOverride) {
   // filters, same output.
   // --------------------------------------------------------------------------
 
+  // Puts only: I2 = lowest |delta| allowed (D2 is the highest). Blank = no floor.
+  var deltaFloor = 0;
+  if (optionType === 'P') {
+    var floorRaw = sheet.getRange(seedRow, SCAN_CONFIG.SEED_COL.DELTA_FLOOR).getValue();
+    if (floorRaw !== '' && floorRaw != null && !isNaN(Number(floorRaw))) deltaFloor = Number(floorRaw);
+    if (deltaFloor > deltaThreshold) {
+      notify_(ui, 'Deep Dive Scan', 'For puts, I2 (lowest delta, ' + deltaFloor + ') must not be above D2 (highest delta, ' + deltaThreshold + ').');
+      return;
+    }
+  }
+
   // H2 = how many top-OI contracts per expiry (3 -> top 3, 5 -> top 5).
   var topNRaw = Number(sheet.getRange(seedRow, SCAN_CONFIG.SEED_COL.TOP_N).getValue());
   var topN = (isFinite(topNRaw) && topNRaw >= 1)
     ? Math.min(Math.floor(topNRaw), SCAN_CONFIG.TOP_N_MAX)
     : SCAN_CONFIG.TOP_N_PER_EXPIRY;
 
-  var scan = scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, optionType === 'P' ? 'max' : 'min');
+  var scan = scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, optionType === 'P' ? 'max' : 'min', deltaFloor);
 
   if (scan.error) {
     notify_(ui, 'Deep Dive Scan', scan.error);
@@ -663,7 +675,7 @@ function runDeepDiveScan(tickerOverride) {
   if (scan.resultRows.length === 0) {
     notify_(ui, 'Deep Dive Scan',
       'Scanned ' + scannedCount + ' contracts across ' + futureExpirationsCount +
-      ' expirations' + boundsNote + ' — none met the |Delta| ' + (optionType === 'P' ? '<=' : '>=') + ' ' + deltaThreshold + ' threshold.'
+      ' expirations' + boundsNote + ' — none met the |Delta| ' + (optionType === 'P' ? ('between ' + deltaFloor + ' and ') : '>= ') + deltaThreshold + ' range.'
     );
     return;
   }
@@ -758,7 +770,7 @@ function runDeepDiveScan(tickerOverride) {
  * scanOptionChainCandidates_ itself returns, so the caller can't tell
  * the difference.
  * ========================================================================== */
-function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, deltaMode) {
+function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, deltaMode, deltaFloor) {
   const cloudFunctionUrl = getCloudFunctionUrl_();
   const sharedSecret = getCloudFunctionSharedSecret_();
   if (!cloudFunctionUrl || !sharedSecret) return null;
@@ -770,7 +782,7 @@ function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, mi
       contentType: 'application/json',
       payload: JSON.stringify({
         apiKey: sharedSecret,
-        chainScan: { ticker: ticker, optionType: optionType, deltaThreshold: deltaThreshold, minDays: minDays, maxDays: maxDays, strikePercent: strikePercent, topN: topN, deltaMode: deltaMode }
+        chainScan: { ticker: ticker, optionType: optionType, deltaThreshold: deltaThreshold, minDays: minDays, maxDays: maxDays, strikePercent: strikePercent, topN: topN, deltaMode: deltaMode, deltaFloor: deltaFloor }
       }),
       muteHttpExceptions: true
     });
@@ -817,14 +829,15 @@ function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, mi
     expirationsScanned: result.expirationsScanned,
     // true only if the deployed Cloud Function echoes topN back (i.e. it applied it).
     topNHonored: result.topN === topN,
-    deltaModeHonored: result.deltaMode === deltaMode,
+    deltaModeHonored: result.deltaMode === deltaMode && (result.deltaFloor || 0) === (deltaFloor || 0),
     error: null
   };
 }
 
 // deltaMode: 'min' (default) keeps |delta| >= threshold; 'max' keeps |delta| <= threshold.
 // Only Deep Dive passes 'max' (for puts); DailyPipeline omits it and is unchanged.
-function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, deltaMode) {
+function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, deltaMode, deltaFloor) {
+  deltaFloor = Number(deltaFloor) > 0 ? Number(deltaFloor) : 0;
   deltaMode = (deltaMode === 'max') ? 'max' : 'min';
   var keepN = (topN && topN >= 1) ? Math.floor(topN) : SCAN_CONFIG.TOP_N_PER_EXPIRY;
 
@@ -836,7 +849,7 @@ function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays,
   // The Cloud Function does its own per-expiry top-N cut. An older deployed
   // version always keeps 2 and never echoes topN, so for N > 2 its rows are
   // unusable — fall through to the sequential scan below in that case.
-  var cloudResult = scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, keepN, deltaMode);
+  var cloudResult = scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, keepN, deltaMode, deltaFloor);
   if (cloudResult && (cloudResult.error || ((keepN <= SCAN_CONFIG.TOP_N_PER_EXPIRY || cloudResult.topNHonored) && (deltaMode !== 'max' || cloudResult.deltaModeHonored)))) return cloudResult;
   if (cloudResult) logToSheet_('Cloud Function ignored topN=' + keepN + ' / deltaMode=' + deltaMode + ' (older deploy) \u2014 using the slower sequential scan.');
 
@@ -931,7 +944,7 @@ function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays,
 
       var delta = blackScholesDeltaDeepDive_(underlyingPrice, c.strike, T, SCAN_CONFIG.RISK_FREE_RATE, dividendYield, iv, optionType);
 
-      if (deltaMode === 'max' ? Math.abs(delta) <= deltaThreshold : Math.abs(delta) >= deltaThreshold) {
+      if (deltaMode === 'max' ? (Math.abs(delta) <= deltaThreshold && Math.abs(delta) >= deltaFloor) : Math.abs(delta) >= deltaThreshold) {
         var bid = (c.bid != null && !isNaN(c.bid)) ? c.bid : null;
         var ask = (c.ask != null && !isNaN(c.ask)) ? c.ask : null;
         var price = (bid != null && ask != null) ? (bid + ask) / 2 : (c.lastPrice || 0);
