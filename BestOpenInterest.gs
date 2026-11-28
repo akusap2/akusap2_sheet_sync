@@ -628,7 +628,7 @@ function runDeepDiveScan(tickerOverride) {
     ? Math.min(Math.floor(topNRaw), SCAN_CONFIG.TOP_N_MAX)
     : SCAN_CONFIG.TOP_N_PER_EXPIRY;
 
-  var scan = scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN);
+  var scan = scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, optionType === 'P' ? 'max' : 'min');
 
   if (scan.error) {
     notify_(ui, 'Deep Dive Scan', scan.error);
@@ -663,7 +663,7 @@ function runDeepDiveScan(tickerOverride) {
   if (scan.resultRows.length === 0) {
     notify_(ui, 'Deep Dive Scan',
       'Scanned ' + scannedCount + ' contracts across ' + futureExpirationsCount +
-      ' expirations' + boundsNote + ' — none met the |Delta| >= ' + deltaThreshold + ' threshold.'
+      ' expirations' + boundsNote + ' — none met the |Delta| ' + (optionType === 'P' ? '<=' : '>=') + ' ' + deltaThreshold + ' threshold.'
     );
     return;
   }
@@ -758,7 +758,7 @@ function runDeepDiveScan(tickerOverride) {
  * scanOptionChainCandidates_ itself returns, so the caller can't tell
  * the difference.
  * ========================================================================== */
-function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent) {
+function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, deltaMode) {
   const cloudFunctionUrl = getCloudFunctionUrl_();
   const sharedSecret = getCloudFunctionSharedSecret_();
   if (!cloudFunctionUrl || !sharedSecret) return null;
@@ -770,7 +770,7 @@ function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, mi
       contentType: 'application/json',
       payload: JSON.stringify({
         apiKey: sharedSecret,
-        chainScan: { ticker: ticker, optionType: optionType, deltaThreshold: deltaThreshold, minDays: minDays, maxDays: maxDays, strikePercent: strikePercent }
+        chainScan: { ticker: ticker, optionType: optionType, deltaThreshold: deltaThreshold, minDays: minDays, maxDays: maxDays, strikePercent: strikePercent, topN: topN, deltaMode: deltaMode }
       }),
       muteHttpExceptions: true
     });
@@ -815,11 +815,17 @@ function scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, mi
     scannedCount: result.scannedCount,
     skippedCount: result.skippedCount,
     expirationsScanned: result.expirationsScanned,
+    // true only if the deployed Cloud Function echoes topN back (i.e. it applied it).
+    topNHonored: result.topN === topN,
+    deltaModeHonored: result.deltaMode === deltaMode,
     error: null
   };
 }
 
-function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN) {
+// deltaMode: 'min' (default) keeps |delta| >= threshold; 'max' keeps |delta| <= threshold.
+// Only Deep Dive passes 'max' (for puts); DailyPipeline omits it and is unchanged.
+function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, topN, deltaMode) {
+  deltaMode = (deltaMode === 'max') ? 'max' : 'min';
   var keepN = (topN && topN >= 1) ? Math.floor(topN) : SCAN_CONFIG.TOP_N_PER_EXPIRY;
 
   // Cloud Function attempt first — fetches every matching expiration
@@ -827,8 +833,12 @@ function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays,
   // what makes a scan with many listed expirations slow today. Fails
   // soft: not configured, unreachable, or errors out for any reason, and
   // this just falls through to the original sequential logic unchanged.
-  var cloudResult = scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent);
-  if (cloudResult) return cloudResult;
+  // The Cloud Function does its own per-expiry top-N cut. An older deployed
+  // version always keeps 2 and never echoes topN, so for N > 2 its rows are
+  // unusable — fall through to the sequential scan below in that case.
+  var cloudResult = scanOptionChainViaCloudFunction_(ticker, optionType, deltaThreshold, minDays, maxDays, strikePercent, keepN, deltaMode);
+  if (cloudResult && (cloudResult.error || ((keepN <= SCAN_CONFIG.TOP_N_PER_EXPIRY || cloudResult.topNHonored) && (deltaMode !== 'max' || cloudResult.deltaModeHonored)))) return cloudResult;
+  if (cloudResult) logToSheet_('Cloud Function ignored topN=' + keepN + ' / deltaMode=' + deltaMode + ' (older deploy) \u2014 using the slower sequential scan.');
 
   var seedExpiry = new Date(Date.now() + minDays * 24 * 3600 * 1000);
   var hasStrikeBound = !isNaN(strikePercent) && strikePercent > 0;
@@ -882,7 +892,12 @@ function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays,
   var scannedCount = 0;
   var skippedCount = 0;
 
+  var scanStart = Date.now();
+  var timeBudgetHit = false;
+
   futureExpirations.forEach(function (expEpoch) {
+    // Apps Script hard-stops at 6 min; stop fetching at ~4.5 min and write what we have.
+    if (Date.now() - scanStart > 270000) { timeBudgetHit = true; return; }
     var chainForDate;
     try {
       chainForDate = fetchYahooOptionsRoot_(ticker, expEpoch, session);
@@ -916,7 +931,7 @@ function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays,
 
       var delta = blackScholesDeltaDeepDive_(underlyingPrice, c.strike, T, SCAN_CONFIG.RISK_FREE_RATE, dividendYield, iv, optionType);
 
-      if (Math.abs(delta) >= deltaThreshold) {
+      if (deltaMode === 'max' ? Math.abs(delta) <= deltaThreshold : Math.abs(delta) >= deltaThreshold) {
         var bid = (c.bid != null && !isNaN(c.bid)) ? c.bid : null;
         var ask = (c.ask != null && !isNaN(c.ask)) ? c.ask : null;
         var price = (bid != null && ask != null) ? (bid + ask) / 2 : (c.lastPrice || 0);
@@ -944,6 +959,8 @@ function scanOptionChainCandidates_(ticker, optionType, deltaThreshold, minDays,
     var top = candidates.slice(0, keepN);
     top.forEach(function (row) { resultRows.push(row); });
   });
+
+  if (timeBudgetHit) logToSheet_('Deep Dive scan hit the time budget \u2014 later expirations were skipped. Raise MinExpiry or lower MaxExpiry to shrink the window.');
 
   return {
     underlyingPrice: underlyingPrice,
@@ -1110,41 +1127,65 @@ function writeExtrinsicColumn_(sheet, firstRow, numberOfRows) {
  */
 function highlightLeastSlippageRows_(sheet, firstRow, resultRows) {
 
-  var diffColIndex = SCAN_CONFIG.COL.DIFF - 1; // 0-based index into each result row array
-  var oiColIndex = SCAN_CONFIG.COL.OI - 1;     // 0-based index into each result row array
+  // ONE row per expiry: the contract with the highest Open Interest
+  // (tie-break: lowest ask-bid diff), highlighted from column A through the
+  // last header column. N expiries -> N highlighted rows.
+  var expiryIdx = SCAN_CONFIG.COL.EXPIRY - 1;
+  var diffIdx = SCAN_CONFIG.COL.DIFF - 1;
+  var oiIdx = SCAN_CONFIG.COL.OI - 1;
 
-  var candidates = [];
-
-  resultRows.forEach(function(row, i) {
-    var diff = row[diffColIndex];
-    if (diff != null && !isNaN(diff)) {
-      candidates.push({
-        sheetRow: firstRow + i,
-        diff: diff,
-        oi: row[oiColIndex] || 0
-      });
+  var best = {};
+  resultRows.forEach(function (row, i) {
+    var key = (row[expiryIdx] instanceof Date) ? row[expiryIdx].getTime() : String(row[expiryIdx]);
+    var oi = row[oiIdx] || 0;
+    var diff = (row[diffIdx] != null && !isNaN(row[diffIdx])) ? row[diffIdx] : Infinity;
+    var cur = best[key];
+    if (!cur || oi > cur.oi || (oi === cur.oi && diff < cur.diff)) {
+      best[key] = { sheetRow: firstRow + i, oi: oi, diff: diff };
     }
   });
 
-  if (!candidates.length) {
-    return;
+  var lastCol = getHighlightLastCol_(sheet);
+  var a1s = Object.keys(best).map(function (k) {
+    return sheet.getRange(best[k].sheetRow, 1, 1, lastCol).getA1Notation();
+  });
+  if (a1s.length) sheet.getRangeList(a1s).setBackground(LEAST_SLIPPAGE_HIGHLIGHT_COLOR);
+
+  // Extrinsic (col O) in red on each highlighted row.
+  var redCells = Object.keys(best).map(function (k) {
+    return sheet.getRange(best[k].sheetRow, SCAN_CONFIG.EXTRINSIC_COL).getA1Notation();
+  });
+  if (redCells.length) sheet.getRangeList(redCells).setFontColor('#ff0000');
+
+  // Lowest Net Price (col N) per expiry -> bright green. Same math as the
+  // sheet's Net Price formula: call = Price + Strike, put = Price - Strike.
+  var strikeIdx = SCAN_CONFIG.COL.STRIKE - 1;
+  var priceIdx = SCAN_CONFIG.COL.PRICE - 1;
+  var lowNet = {};
+  resultRows.forEach(function (row, i) {
+    var label = String(row[strikeIdx]);
+    var k = parseFloat(label.replace(/[^0-9.]/g, ''));
+    var price = Number(row[priceIdx]);
+    if (isNaN(k) || isNaN(price)) return;
+    var net = /C$/i.test(label) ? price + k : price - k;
+    var key = (row[expiryIdx] instanceof Date) ? row[expiryIdx].getTime() : String(row[expiryIdx]);
+    if (!lowNet[key] || net < lowNet[key].net) lowNet[key] = { sheetRow: firstRow + i, net: net };
+  });
+  var greenCells = Object.keys(lowNet).map(function (k) {
+    return sheet.getRange(lowNet[k].sheetRow, SCAN_CONFIG.TRAILING_FORMULA_FIRST_COL).getA1Notation();
+  });
+  if (greenCells.length) sheet.getRangeList(greenCells).setBackground('#00ff00');
+}
+
+
+// Last column with a header in row 1 (capped before the S:U scratch columns).
+function getHighlightLastCol_(sheet) {
+  var maxCol = Math.min(SCAN_CONFIG.CLEAR_EXTRA_FIRST_COL - 1, Math.max(sheet.getLastColumn(), SCAN_CONFIG.LAST_RAW_COL));
+  var hdr = sheet.getRange(1, 1, 1, maxCol).getValues()[0];
+  for (var c = hdr.length - 1; c >= 0; c--) {
+    if (String(hdr[c]).trim() !== '') return Math.max(c + 1, SCAN_CONFIG.TRAILING_FORMULA_LAST_COL);
   }
-
-  candidates.sort(function(a, b) {
-    if (b.oi !== a.oi) {
-      return b.oi - a.oi; // highest OI first
-    }
-    return a.diff - b.diff; // tie-break: lowest slippage first
-  });
-
-  var toHighlight =
-    candidates.slice(0, SCAN_CONFIG.LEAST_SLIPPAGE_HIGHLIGHT_COUNT);
-
-  toHighlight.forEach(function(c) {
-    sheet
-      .getRange(c.sheetRow, 1, 1, SCAN_CONFIG.LAST_RAW_COL)
-      .setBackground(LEAST_SLIPPAGE_HIGHLIGHT_COLOR);
-  });
+  return SCAN_CONFIG.TRAILING_FORMULA_LAST_COL;
 }
 
 
@@ -1364,15 +1405,10 @@ function clearPreviousResults_(
 
 
 
-  // A:M
-  sheet
-    .getRange(
-      firstRow,
-      1,
-      rowCount,
-      SCAN_CONFIG.LAST_RAW_COL
-    )
-    .clearContent()
+  // A:M content; background reset runs through the last header column so
+  // the full-width expiry highlight from the previous scan is wiped too.
+  sheet.getRange(firstRow, 1, rowCount, SCAN_CONFIG.LAST_RAW_COL).clearContent();
+  sheet.getRange(firstRow, 1, rowCount, getHighlightLastCol_(sheet))
     .setBackground(null)  // resets any prior highlight — see highlightLeastSlippageRows_
     .setFontColor(null);  // this script never sets font color for any reason — kept explicitly reset to default
 
