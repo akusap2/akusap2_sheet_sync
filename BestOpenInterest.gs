@@ -173,13 +173,12 @@ var SCAN_CONFIG = {
   },
 
 
-  // Hedge/Growth block lives in W:AC — columns R:U rows 1-2 hold your own
-  // scenario table (760/684, 780/702, 5%/10%) and are never touched.
-  HEDGE_GROWTH_FIRST_COL: 23, // W
-  HEDGE_GROWTH_LAST_COL: 29,  // AC
-  ROW_HIGHLIGHT_LAST_COL: 17, // Q (Validation Status) — end of the main table
-  CLEAR_EXTRA_FIRST_COL: 19, // S
-  CLEAR_EXTRA_LAST_COL: 21,  // U
+  // Hedge/Growth block sits right after "# of days" (Q:W). The old Validation
+  // Status column and scenario table that used to occupy Q:V were removed from
+  // the sheet, so the block is no longer parked out at W:AC.
+  HEDGE_GROWTH_FIRST_COL: 17, // Q  (Q Hedge, R Growth, S slippage, T-W metrics, X Overall)
+  HEDGE_GROWTH_LAST_COL: 24,  // X (last = Overall top 3)
+  ROW_HIGHLIGHT_LAST_COL: 16, // P — end of the main table; the block continues at Q
 
 
   // N:P (Net Price, Extra from current price, # of days) hold YOUR
@@ -199,6 +198,10 @@ var SCAN_CONFIG = {
   TOP_N_MAX: 25,             // safety cap on DeepDive!H2
   EXTRINSIC_COL: 15,         // O — script overwrites your 'Extra from current price' formula with a per-row Extrinsic formula
   EXTRINSIC_HEADER: 'Extrinsic ($)',
+
+  // O2 — "Last run" stamp, written after every successful Deep Dive scan.
+  // Row 2 is the settings row and is never cleared by clearPreviousResults_.
+  LAST_RUN_COL: 15,          // O
 
   // How many rows get background-highlighted after each scan, ranked by
   // highest Open Interest first and lowest Ask-Bid slippage as the
@@ -729,6 +732,7 @@ function runDeepDiveScan(tickerOverride) {
     if (isFinite(lbRaw) && lbRaw > 0) lossBudget = lbRaw > 1 ? lbRaw / 100 : lbRaw;   // J2: 5 or 0.05 both mean 5%
   }
   writeHedgeGrowth_(sheet, SCAN_CONFIG.FIRST_OUTPUT_ROW, resultRows, scan.resultRows, optionType, underlyingPrice, lossBudget);
+  stampLastRun_(sheet);
 
   var completionMessage =
     'Wrote ' + resultRows.length + ' rows across ' + futureExpirationsCount +
@@ -1107,7 +1111,7 @@ function writeResults_(sheet, resultRows) {
 
 var HEDGE_GROWTH_CONFIG = {
   HORIZON_DAYS: 30,                       // scenarios are priced this many days out (or at expiry if sooner)
-  MAX_SPREAD_PCT: 3,                      // rows with (ask-bid)/price above this are listed but never ranked
+  MAX_SPREAD_PCT: 3,                      // rows with slippage (half of ask-bid, / mid) above this % are listed but never ranked
   HEDGE_SCENARIOS: [-0.20, -0.10, -0.05, 0, 0.05, 0.10],  // stock move over the horizon (shown: worst case)
   HEDGE_DROP: -0.10,                      // the stock drop the loss budget applies to
   HEDGE_LOSS_BUDGET: 0.05,                // default: max net loss (% of position) at HEDGE_DROP; override in DeepDive!J2
@@ -1116,8 +1120,9 @@ var HEDGE_GROWTH_CONFIG = {
   MAX_EXT_PER_YEAR: 0.15,                 // calls: extrinsic as % of stock, annualised, above this = flagged
   IV_DOWN_BUMP: 2,                        // stock -10% -> IV +20% (relative); crashes lift IV
   IV_UP_DROP: 1,                          // stock +10% -> IV -10%
-  HEDGE_COLOR: '#d2b48c',                 // light brown
-  GROWTH_COLOR: '#b6d7a8'                 // light green
+  HEDGE_COLOR: '#d2b48c',                 // light brown  (per-expiry #1, puts)
+  GROWTH_COLOR: '#b6d7a8',                // light green  (per-expiry #1, calls)
+  OVERALL_COLORS: ['#00ff00', '#ffff00', '#b6d7a8']  // overall #1 bright green, #2 yellow, #3 light green
 };
 
 // Black-Scholes price (no dividend; T in years). T<=0 -> intrinsic.
@@ -1165,9 +1170,13 @@ function writeHedgeGrowth_(sheet, firstRow, resultRows, candidates, optionType, 
   var n = resultRows.length;
   var budget = (lossBudget > 0) ? lossBudget : cfg.HEDGE_LOSS_BUDGET;
 
+  // The sheet may have been trimmed to fewer columns — add what the block needs.
+  var needCols = SCAN_CONFIG.HEDGE_GROWTH_LAST_COL;
+  if (sheet.getMaxColumns() < needCols) sheet.insertColumnsAfter(sheet.getMaxColumns(), needCols - sheet.getMaxColumns());
+
   var headers = isPut
-    ? ['Hedge', 'Growth', 'Spread %', 'Net -10% (stock+put)', 'Net flat (carry)', 'Net +10% (upside kept)', 'Worst case %']
-    : ['Hedge', 'Growth', 'Spread %', 'Return +10%', 'Return -10%', 'Reward / risk', 'Extrinsic % of stock / yr'];
+    ? ['Hedge', 'Growth', 'Slippage % (½ spread)', 'Net -10% (stock+put)', 'Net flat (carry)', 'Net +10% (upside kept)', 'Worst case %', 'Overall top 3']
+    : ['Hedge', 'Growth', 'Slippage % (½ spread)', 'Return +10%', 'Return -10%', 'Reward / risk', 'Extrinsic % of stock / yr', 'Overall top 3'];
   sheet.getRange(1, c0, 1, headers.length).setValues([headers]);
 
   var out = [];
@@ -1180,9 +1189,10 @@ function writeHedgeGrowth_(sheet, firstRow, resultRows, candidates, optionType, 
     var expiry = resultRows[i][2];
     var dte = Math.max((expiry instanceof Date ? expiry.getTime() - Date.now() : 0) / 86400000, 1);
     var spread = resultRows[i][10];
-    var spreadPct = (price > 0 && spread !== null && spread !== '' && !isNaN(Number(spread))) ? Number(spread) / price : null;
+    // Slippage = what you give up filling at the bid/ask instead of the mid = HALF the spread.
+    var spreadPct = (price > 0 && spread !== null && spread !== '' && !isNaN(Number(spread))) ? Number(spread) / 2 / price : null;
 
-    if (isNaN(K) || !(price > 0) || !(iv > 0)) { out.push(['', '', spreadPct, '', '', '', '']); continue; }
+    if (isNaN(K) || !(price > 0) || !(iv > 0)) { out.push(['', '', spreadPct, '', '', '', '', '']); continue; }
 
     var gateOk = spreadPct !== null && spreadPct * 100 <= cfg.MAX_SPREAD_PCT;
     var exp = (expiry instanceof Date) ? expiry.getTime() : String(expiry);
@@ -1194,7 +1204,7 @@ function writeHedgeGrowth_(sheet, firstRow, resultRows, candidates, optionType, 
       var worst = Math.min.apply(null, cfg.HEDGE_SCENARIOS.map(netAt));
       item.inBudget = net10 >= -budget;
       item.net10 = net10; item.flat = flat;
-      out.push(['', '', spreadPct, net10, flat, up10, worst]);
+      out.push(['', '', spreadPct, net10, flat, up10, worst, '']);
     } else {
       var up = scenarioOptionValue_(S, K, dte, iv, cfg.GROWTH_UP, 'C') / price - 1;
       var down = scenarioOptionValue_(S, K, dte, iv, cfg.GROWTH_DOWN, 'C') / price - 1;
@@ -1202,9 +1212,28 @@ function writeHedgeGrowth_(sheet, firstRow, resultRows, candidates, optionType, 
       var extYear = (Math.max(price - Math.max(S - K, 0), 0) / S) * (365 / dte);
       item.ratio = ratio;
       item.extOk = extYear <= cfg.MAX_EXT_PER_YEAR;
-      out.push(['', '', spreadPct, up, down, ratio, extYear]);
+      out.push(['', '', spreadPct, up, down, ratio, extYear, '']);
     }
     if (gateOk) items.push(item);
+  }
+
+  // One ranking rule for any group of rows (a single expiry, or the whole scan).
+  function rankGroup(grp) {
+    var pass, tag = '';
+    if (isPut) {
+      pass = grp.filter(function (x) { return x.inBudget; });
+      if (pass.length) {
+        pass.sort(function (a, b) { return (b.flat - a.flat) || (b.net10 - a.net10); }); // cheapest carry first
+      } else {
+        pass = grp.slice().sort(function (a, b) { return b.net10 - a.net10; });          // closest to the budget
+        tag = ' (over budget)';
+      }
+    } else {
+      pass = grp.filter(function (x) { return x.extOk; });
+      if (!pass.length) { pass = grp.slice(); tag = ' (high extrinsic)'; }
+      pass.sort(function (a, b) { return b.ratio - a.ratio; });
+    }
+    return { list: pass, tag: tag };
   }
 
   var byExpiry = {};
@@ -1213,28 +1242,17 @@ function writeHedgeGrowth_(sheet, firstRow, resultRows, candidates, optionType, 
   var base = ['Best', '2nd best', '3rd best'];
   var winners = [];
   Object.keys(byExpiry).forEach(function (k) {
-    var grp = byExpiry[k];
-    var pass, fallbackTag;
-    if (isPut) {
-      pass = grp.filter(function (x) { return x.inBudget; });
-      if (pass.length) {
-        pass.sort(function (a, b) { return (b.flat - a.flat) || (b.net10 - a.net10); }); // cheapest carry first
-        fallbackTag = '';
-      } else {
-        pass = grp.slice().sort(function (a, b) { return b.net10 - a.net10; });          // closest to the budget
-        fallbackTag = ' (over budget)';
-      }
-    } else {
-      pass = grp.filter(function (x) { return x.extOk; });
-      if (pass.length) { fallbackTag = ''; }
-      else { pass = grp.slice(); fallbackTag = ' (high extrinsic)'; }
-      pass.sort(function (a, b) { return b.ratio - a.ratio; });
-    }
-    pass.slice(0, 3).forEach(function (x, rank) { out[x.idx][labelCol] = base[rank] + fallbackTag; });
-    winners.push(pass[0]);
+    var r = rankGroup(byExpiry[k]);
+    r.list.slice(0, 3).forEach(function (x, rank) { out[x.idx][labelCol] = base[rank] + r.tag; });
+    winners.push(r.list[0]);
   });
 
-  sheet.getRange(firstRow, c0, n, 7).setValues(out);
+  // Overall top 3 across ALL expiries in this scan (column X + Price colours).
+  var overall = items.length ? rankGroup(items) : { list: [], tag: '' };
+  var overallTop = overall.list.slice(0, 3);
+  overallTop.forEach(function (x, rank) { out[x.idx][7] = '#' + (rank + 1) + ' overall' + overall.tag; });
+
+  sheet.getRange(firstRow, c0, n, 8).setValues(out);
   sheet.getRange(firstRow, c0 + 2, n, 5).setNumberFormat('0.0%');
   if (!isPut) sheet.getRange(firstRow, c0 + 5, n, 1).setNumberFormat('0.00"x"');
 
@@ -1242,8 +1260,12 @@ function writeHedgeGrowth_(sheet, firstRow, resultRows, candidates, optionType, 
     sheet.getRangeList(winners.map(function (w) {
       return sheet.getRange(firstRow + w.idx, SCAN_CONFIG.COL.PRICE).getA1Notation();
     })).setBackground(isPut ? cfg.HEDGE_COLOR : cfg.GROWTH_COLOR);
+    // Overall colours go on last so they win over the per-expiry colour on the same cell.
+    overallTop.forEach(function (x, rank) {
+      sheet.getRange(firstRow + x.idx, SCAN_CONFIG.COL.PRICE).setBackground(cfg.OVERALL_COLORS[rank]);
+    });
   } else {
-    logToSheet_('Hedge/Growth: no row passed the ' + cfg.MAX_SPREAD_PCT + '% spread gate, so nothing was ranked.');
+    logToSheet_('Hedge/Growth: no row passed the ' + cfg.MAX_SPREAD_PCT + '% slippage gate (half-spread / mid), so nothing was ranked.');
   }
 }
 
@@ -1552,6 +1574,25 @@ function reconcileTrailingFormulas_(
  * Catalyst, Date, etc.).
  * ============================================================================
  */
+/**
+ * Writes "Last run: yyyy-MM-dd HH:mm:ss TZ" into DeepDive!O2 (spreadsheet time
+ * zone). Plain text so Sheets doesn't reformat it as a date. Never throws —
+ * a failed stamp must not fail an otherwise good scan. One extra setValue
+ * per scan (negligible runtime).
+ */
+function stampLastRun_(sheet) {
+  try {
+    var tz = SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone();
+    var stamp = 'Last run: ' + Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss z');
+    sheet.getRange(SCAN_CONFIG.SEED_ROW, SCAN_CONFIG.LAST_RUN_COL)
+      .setNumberFormat('@')
+      .setValue(stamp);
+  } catch (e) {
+    // intentionally swallowed — see above
+  }
+}
+
+
 function clearPreviousResults_(
   sheet,
   firstRow
@@ -1585,19 +1626,13 @@ function clearPreviousResults_(
 
 
 
-  // W:AC (Hedge / Growth block) — wiped every scan, then rewritten
-  sheet.getRange(firstRow, SCAN_CONFIG.HEDGE_GROWTH_FIRST_COL, rowCount,
-    SCAN_CONFIG.HEDGE_GROWTH_LAST_COL - SCAN_CONFIG.HEDGE_GROWTH_FIRST_COL + 1).clearContent();
-
-  // S:U
-  sheet
-    .getRange(
-      firstRow,
-      SCAN_CONFIG.CLEAR_EXTRA_FIRST_COL,
-      rowCount,
-      SCAN_CONFIG.CLEAR_EXTRA_LAST_COL - SCAN_CONFIG.CLEAR_EXTRA_FIRST_COL + 1
-    )
-    .clearContent();
+  // Q:W (Hedge / Growth block) — wiped every scan, then rewritten. Clipped to
+  // the sheet's real width in case columns were trimmed.
+  var blockFirst = SCAN_CONFIG.HEDGE_GROWTH_FIRST_COL;
+  var blockLast = Math.min(SCAN_CONFIG.HEDGE_GROWTH_LAST_COL, sheet.getMaxColumns());
+  if (blockLast >= blockFirst) {
+    sheet.getRange(firstRow, blockFirst, rowCount, blockLast - blockFirst + 1).clearContent();
+  }
 
 
 
