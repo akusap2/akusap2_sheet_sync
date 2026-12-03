@@ -1575,18 +1575,28 @@ function reconcileTrailingFormulas_(
  * ============================================================================
  */
 /**
- * Writes "Last run: yyyy-MM-dd HH:mm:ss TZ" into DeepDive!O2 (spreadsheet time
- * zone). Plain text so Sheets doesn't reformat it as a date. Never throws —
- * a failed stamp must not fail an otherwise good scan. One extra setValue
- * per scan (negligible runtime).
+ * Writes the last-run time (US Eastern, e.g. "12/1 1:24 PM ET") into
+ * DeepDive!O2, replacing the leftover row-2 formula that was sitting there.
+ * Plain text so Sheets doesn't reformat it as a date. Never throws — a failed
+ * stamp must not fail an otherwise good scan. One extra cell write per scan
+ * (negligible runtime).
  */
 function stampLastRun_(sheet) {
   try {
-    var tz = SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone();
-    var stamp = 'Last run: ' + Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss z');
+    // Explicit US Eastern time — this spreadsheet's own time zone is GMT, so
+    // getSpreadsheetTimeZone() would have stamped GMT.
+    var tz = 'America/New_York';
+    var now = new Date();
+    // Short text so it fits column O (80px) without being cut off; full
+    // timestamp goes in the cell note (hover the corner mark).
+    var shortStamp = Utilities.formatDate(now, tz, 'M/d h:mm a') + ' ET';
+    var fullStamp = 'Last run: ' + Utilities.formatDate(now, tz, 'yyyy-MM-dd HH:mm:ss z');
     sheet.getRange(SCAN_CONFIG.SEED_ROW, SCAN_CONFIG.LAST_RUN_COL)
       .setNumberFormat('@')
-      .setValue(stamp);
+      .setValue(shortStamp)
+      .setFontSize(8)
+      .setHorizontalAlignment('center')
+      .setNote(fullStamp);
   } catch (e) {
     // intentionally swallowed — see above
   }
