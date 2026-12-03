@@ -3,7 +3,7 @@
  * Needs Options.gs in the same project (reuses chainToken_, chainGet_, chainPick_, chainKey_).
  *
  * ONE-TIME: paste as a new file "Exit", save, run exitSetup once, authorize.
- * REFRESH:  menu Exit > Refresh, or tick the checkbox in Exit!B3 (works in the phone app).
+ * REFRESH:  menu Mixed > Exit Plan > Refresh (needs the exitMenu_ line in momentum.gs mixedAddMenu_), or tick the checkbox in Exit!B3 (works in the phone app).
  *
  * Yours to edit in POSITIONS: Qty (0 = closed, drops out), Avg Cost, Stop, Target, Verdict, Do Now,
  * Event Date, Event Move %, Tilt %/yr, Weekly Notes, Research. Refresh only rewrites the live
@@ -44,17 +44,24 @@ function exitSetup() {
   const ss = SpreadsheetApp.getActive();
   ScriptApp.getProjectTriggers().forEach(function (t) {
     const f = t.getHandlerFunction();
-    if (f === 'exitAddMenu' || f === 'exitOnEdit') ScriptApp.deleteTrigger(t);
+    if (f === 'exitAddMenu' || f === 'exitOnEdit') ScriptApp.deleteTrigger(t);   // exitAddMenu = old separate-menu trigger
   });
-  ScriptApp.newTrigger('exitAddMenu').forSpreadsheet(ss).onOpen().create();
   ScriptApp.newTrigger('exitOnEdit').forSpreadsheet(ss).onEdit().create();
   exitAddMenu();
   ss.getSheetByName(EXITP.SHEET).getRange('B3').insertCheckboxes();
   exitRefresh();
 }
 
+// "Exit Plan" submenu inside the "Mixed" menu (momentum.gs mixedAddMenu_ adds it).
+function exitMenu_() {
+  return SpreadsheetApp.getUi().createMenu('🚪 Exit Plan')
+    .addItem('🔄 Refresh exit plan', 'exitRefresh')
+    .addItem('⚙ Setup (phone checkbox B3)', 'exitSetup');
+}
+
+// Old installable on-open trigger target, and exitSetup uses it to redraw the menu right away.
 function exitAddMenu() {
-  SpreadsheetApp.getUi().createMenu('Exit').addItem('Refresh exit plan', 'exitRefresh').addToUi();
+  mixedAddMenu_();
 }
 
 function exitOnEdit(e) {
