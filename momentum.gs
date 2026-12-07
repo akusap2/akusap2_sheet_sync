@@ -1486,6 +1486,7 @@ function mixedAddMenu_() {
   m.addSubMenu(quickLeapMenu_());
   if (typeof cspMenu_ === 'function') m.addSubMenu(cspMenu_());
   if (typeof earnMenu_ === 'function') m.addSubMenu(earnMenu_());
+  if (typeof exitMenu_ === 'function') m.addSubMenu(exitMenu_());
   m.addToUi();
 }
 

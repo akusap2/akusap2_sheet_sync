@@ -326,6 +326,13 @@ function exitDays_(a, b) { return Math.round((Date.parse(b + 'T00:00:00Z') - Dat
 function exitR_(n, d) { const f = Math.pow(10, d); return Math.round(n * f) / f; }
 function exitIso_(v) {
   if (v === '' || v === null || v === undefined) return '';
-  if (Object.prototype.toString.call(v) === '[object Date]') return Utilities.formatDate(v, SpreadsheetApp.getActive().getSpreadsheetTimeZone(), 'yyyy-MM-dd');
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    // getSpreadsheetTimeZone() can come back null (no active sheet / unset zone) and formatDate then throws "timeZone should be of type String"
+    let tz = null;
+    try { tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone(); } catch (e) { tz = null; }
+    if (typeof tz !== 'string' || !tz) tz = Session.getScriptTimeZone();
+    if (typeof tz !== 'string' || !tz) tz = 'America/New_York';
+    return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  }
   return String(v).slice(0, 10);
 }
